@@ -48,7 +48,7 @@ docker compose down
 # 生产模式在 compose 后添加 -f docker-compose.prod.yml
 ```
 
-也可用 [启动脚本](start.sh)和[停止脚本](stop.sh)，传入 `dev` 或 `prod` 选择相同部署模式。停止或移除容器不会清空宿主机数据目录。`down -v` 删除 Compose 管理的卷（开发模式包含前端匿名依赖卷），**不会**删除绑定的 PostgreSQL 数据目录。
+也可用 [启动脚本](start.sh)和[停止脚本](stop.sh)，传入 `dev` 或 `prod` 选择相同部署模式。开发启动脚本使用 `--build`，以同步新增的镜像依赖；源代码热重载不会安装 Python 包。如果已有开发容器报 `No module named 'openpyxl'`，只需重建后端：`docker compose up -d --no-deps --build backend`。停止或移除容器不会清空宿主机数据目录。`down -v` 删除 Compose 管理的卷（开发模式包含前端匿名依赖卷），**不会**删除绑定的 PostgreSQL 数据目录。
 
 ## 3. 本地开发
 

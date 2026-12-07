@@ -63,7 +63,15 @@ def test_integrity_script_stops_after_backend_failure(tmp_path):
 def test_start_without_stdin_defaults_to_development(tmp_path):
     result = run_script(tmp_path, "start.sh")
     assert result.returncode == 0, result.stderr
-    assert "docker:compose -f docker-compose.yml up -d" in result.stdout
+    assert "docker:compose -f docker-compose.yml up -d --build" in result.stdout.splitlines()
+
+
+@pytest.mark.parametrize("mode", ["prod", "2"])
+def test_start_production_uses_published_images_without_building(tmp_path, mode):
+    result = run_script(tmp_path, "start.sh", mode)
+    assert result.returncode == 0, result.stderr
+    assert "docker:compose -f docker-compose.prod.yml up -d" in result.stdout.splitlines()
+    assert "--build" not in result.stdout
 
 
 def test_stop_without_stdin_keeps_volumes_in_production(tmp_path):

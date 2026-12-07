@@ -3,9 +3,9 @@ import { createApp, nextTick } from 'vue'
 import * as XLSX from 'xlsx/xlsx.mjs'
 import EventList from './EventList.vue'
 
-const { push, getList, deleteEvent, rankingScorecards, eliminationRounds, eliminationScorecards, drafts, loadDraft, saveWorkbook, saveConfiguration, deleteDraft } = vi.hoisted(() => ({
+const { push, getList, deleteEvent, rankingScorecards, eliminationRounds, eliminationScorecards, eliminationScorecardChecklist, drafts, loadDraft, saveWorkbook, saveConfiguration, deleteDraft } = vi.hoisted(() => ({
   push: vi.fn(), getList: vi.fn(), deleteEvent: vi.fn(), rankingScorecards: vi.fn(),
-  eliminationRounds: vi.fn(), eliminationScorecards: vi.fn(), drafts: new Map(),
+  eliminationRounds: vi.fn(), eliminationScorecards: vi.fn(), eliminationScorecardChecklist: vi.fn(), drafts: new Map(),
   loadDraft: vi.fn(), saveWorkbook: vi.fn(), saveConfiguration: vi.fn(), deleteDraft: vi.fn(),
 }))
 vi.mock('@/utils/scorecardDraftStorage', () => ({
@@ -13,7 +13,7 @@ vi.mock('@/utils/scorecardDraftStorage', () => ({
 }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push }) }))
 vi.mock('@/api', () => ({
-  eventAPI: { getList, delete: deleteEvent, rankingScorecards, eliminationRounds, eliminationScorecards },
+  eventAPI: { getList, delete: deleteEvent, rankingScorecards, eliminationRounds, eliminationScorecards, eliminationScorecardChecklist },
   dictionaryAPI: { getAll: async () => ({ data: { competitionGroups: [
     { bow_type: 'recurve', distance: '10m', group_code: 'A' },
     { bow_type: 'compound', distance: '18m', group_code: 'B' },
@@ -30,7 +30,7 @@ function mount(component = EventList, props = {}) {
   app.mount(root)
 }
 beforeEach(() => {
-  for (const mock of [getList, push, deleteEvent, rankingScorecards, eliminationRounds, eliminationScorecards, loadDraft, saveWorkbook, saveConfiguration, deleteDraft]) mock.mockReset()
+  for (const mock of [getList, push, deleteEvent, rankingScorecards, eliminationRounds, eliminationScorecards, eliminationScorecardChecklist, loadDraft, saveWorkbook, saveConfiguration, deleteDraft]) mock.mockReset()
   drafts.clear()
   loadDraft.mockImplementation(async id => drafts.get(id) ?? null)
   saveWorkbook.mockImplementation(async (id, workbook, configuration) => { drafts.set(id, { workbook, configuration }) })
@@ -183,6 +183,29 @@ const header = Array.from({ length: 4 }, () => ['靶位号', '俱乐部', '姓�
 const positions = (first, second) => ['1A', '测试俱乐部', first, '1B', '测试俱乐部', second, '1C', null, null, '1D', null, null]
 const gold = { key: 'gold', label: '金牌赛', target_counts: [1, 2] }
 const pdf = () => new Blob(['%PDF-test'], { type: 'application/pdf' })
+const checklistMime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+function checklist(ranges) {
+  const book = XLSX.utils.book_new()
+  const [start, end] = ranges.gold
+  const targets = start === end ? [start + '左', start + '右'] : [start, end]
+  const rows = targets.map((target, i) => [i + 1, null, null, 0, 0, 0, 0, 0, 0, 0, target])
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), '核对表')
+  return new Blob([XLSX.write(book, { type: 'array', bookType: 'xlsx' })], { type: checklistMime })
+}
+async function unzipScorecards(blob) {
+  const bytes = await new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(new Uint8Array(reader.result))
+    reader.onerror = reject
+    reader.readAsArrayBuffer(blob)
+  })
+  const archive = XLSX.CFB.read(bytes, { type: 'array' })
+  return new Map(archive.FileIndex.flatMap((file, index) => {
+    const path = archive.FullPaths[index].slice(archive.FullPaths[0].length)
+    const name = new TextDecoder().decode(Uint8Array.from(path, char => char.charCodeAt(0)))
+    return /[.](pdf|xlsx)$/.test(name) ? [[name, file.content]] : []
+  }))
+}
 const dialog = () => document.querySelector('[role=dialog]')
 const groups = () => [...dialog().querySelectorAll('[data-test=scorecard-group]')]
 const action = (name, owner = dialog()) => [...owner.querySelectorAll('button')].find(node => node.textContent.trim() === name)
@@ -225,6 +248,7 @@ function fill(group, start, end = start) {
 function setupScorecards() {
   getList.mockResolvedValue({ items: [event(42, 2026, '冬季赛'), event(89, 2026, '秋季赛')], total: 2 })
   eliminationRounds.mockResolvedValue({ participant_count: 2, rounds: [gold] })
+  eliminationScorecardChecklist.mockImplementation(async (_id, data) => checklist(data.ranges))
   const downloads = []
   const blobs = []
   vi.stubGlobal('URL', Object.assign(class extends URL {}, {
@@ -235,7 +259,7 @@ function setupScorecards() {
   return { downloads, blobs }
 }
 
-it('imports a station workbook once, generates ranking PDF, and packages all valid elimination PDFs without regenerating a single download', async () => {
+it('imports a station workbook once, supports independent checklist downloads and packages each group’s PDF and checklist without regenerating either', async () => {
   const { downloads, blobs } = setupScorecards()
   rankingScorecards.mockResolvedValue(pdf())
   eliminationScorecards.mockImplementation(async () => pdf())
@@ -266,19 +290,79 @@ it('imports a station workbook once, generates ranking PDF, and packages all val
   await nextTick()
   expect(confirmButton().disabled).toBe(true)
   expect(groups()[1].textContent).toContain('当前共 3 个')
+  expect(action('生成本组核对表', groups()[1]).disabled).toBe(true)
+  expect(action('生成本组 PDF', groups()[1]).disabled).toBe(true)
+  const generateChecklist = action('生成本组核对表', groups()[0])
+  expect(generateChecklist.disabled).toBe(false)
+  let finishChecklist
+  eliminationScorecardChecklist.mockImplementationOnce((_id, { ranges }) => new Promise(resolve => {
+    finishChecklist = () => resolve(checklist(ranges))
+  }))
+  generateChecklist.click()
+  await nextTick()
+  expect(generateChecklist.disabled).toBe(true)
+  expect(action('生成本组 PDF', groups()[0]).disabled).toBe(true)
+  finishChecklist()
+  await vi.waitFor(() => expect(downloads[1]).toBe('2026年秋季赛_10米反曲弓男子组_个人淘汰赛手卡核对表.xlsx'))
+  expect(eliminationScorecards).not.toHaveBeenCalled()
+  expect(groups()[0].querySelector('a[download$=".xlsx"]')).not.toBeNull()
   action('生成本组 PDF', groups()[0]).click()
-  await vi.waitFor(() => expect(downloads[1]).toMatch(/10米反曲弓男子组.*[.]pdf$/))
+  await vi.waitFor(() => expect(downloads[2]).toMatch(/10米反曲弓男子组.*[.]pdf$/))
   fill(groups()[1], 20, 21)
   await nextTick()
   expect(confirmButton().disabled).toBe(false)
   confirmButton().click()
-  await vi.waitFor(() => expect(downloads[2]).toBe('2026年秋季赛_淘汰赛手卡.zip'))
+  await vi.waitFor(() => expect(downloads[3]).toBe('2026年秋季赛_淘汰赛手卡.zip'))
   expect(eliminationScorecards.mock.calls.map(([id, data]) => [id, data.bow_type, data.distance, data.gender_group, data.ranges])).toEqual([
     [89, 'recurve', '10m', 'men', { gold: [5, 5] }], [89, 'compound', '18m', 'women', { gold: [20, 21] }],
   ])
+  expect(eliminationScorecardChecklist.mock.calls).toEqual(eliminationScorecards.mock.calls)
   expect(blobs.at(-1).type).toBe('application/zip')
+  const files = await unzipScorecards(blobs.at(-1))
+  expect([...files.keys()]).toEqual([
+    '2026年秋季赛_10米反曲弓男子组_淘汰赛手卡.pdf', downloads[1],
+    '2026年秋季赛_18米复合弓女子组_淘汰赛手卡.pdf', '2026年秋季赛_18米复合弓女子组_个人淘汰赛手卡核对表.xlsx',
+  ])
+  const book = XLSX.read(files.get(downloads[1]))
+  expect(XLSX.utils.sheet_to_json(book.Sheets[book.SheetNames[0]], { header: 1, defval: null })).toEqual([
+    [1, null, null, 0, 0, 0, 0, 0, 0, 0, '5左'], [2, null, null, 0, 0, 0, 0, 0, 0, 0, '5右'],
+  ])
   expect(dialog().querySelector('a[download$=".zip"]')?.textContent).toBe('下载全部 ZIP')
+  expect(action('生成本组核对表', groups()[0])).toBe(generateChecklist)
+  expect(action('生成本组 PDF', groups()[0]).nextElementSibling).toBe(generateChecklist)
+  expect([...groups()[0].querySelectorAll('.actions button, .actions a')].map(node => node.textContent)).toEqual([
+    '生成本组 PDF', '生成本组核对表', '下载 PDF', '下载核对表',
+  ])
+  generateChecklist.click()
+  await vi.waitFor(() => expect(downloads[4]).toBe(downloads[1]))
+  expect(eliminationScorecardChecklist).toHaveBeenCalledTimes(2)
   expect(push).not.toHaveBeenCalled()
+})
+
+it('keeps successful downloads but does not package a partial ZIP after a checklist failure', async () => {
+  const { downloads, blobs } = setupScorecards()
+  eliminationScorecards.mockResolvedValue(pdf())
+  eliminationScorecardChecklist.mockRejectedValueOnce({ detail: '核对表暂不可用' })
+  await openScorecards()
+  await upload(workbook(), 1)
+  fill(groups()[0], 5)
+  fill(groups()[1], 20, 21)
+  await nextTick()
+  confirmButton().click()
+  await vi.waitFor(() => expect(dialog().textContent).toContain('有文件生成失败'))
+  expect(groups()[0].textContent).toContain('核对表暂不可用')
+  expect(groups()[0].querySelector('a[download$=".pdf"]')).not.toBeNull()
+  expect(groups()[0].querySelector('a[download$=".xlsx"]')).toBeNull()
+  expect(groups()[1].querySelector('a[download$=".xlsx"]')).not.toBeNull()
+  expect(dialog().querySelector('a[download$=".zip"]')).toBeNull()
+  expect(downloads).toEqual([])
+
+  confirmButton().click()
+  await vi.waitFor(() => expect(downloads[0]).toMatch(/[.]zip$/))
+  expect(eliminationScorecards).toHaveBeenCalledTimes(2)
+  expect(eliminationScorecardChecklist.mock.calls.map(call => call[1].gender_group)).toEqual(['men', 'women', 'men'])
+  expect((await unzipScorecards(blobs.at(-1))).size).toBe(4)
+  expect(dialog().querySelector('[role=alert]')).toBeNull()
 })
 
 it('retains drafts on reopening and clears only the changed roster on reimport', async () => {
@@ -290,7 +374,7 @@ it('retains drafts on reopening and clears only the changed roster on reimport',
   fill(groups()[1], 20, 21)
   await nextTick()
   action('生成本组 PDF', groups()[1]).click()
-  await vi.waitFor(() => expect(groups()[1].querySelector('a')).not.toBeNull())
+  await vi.waitFor(() => expect(groups()[1].querySelectorAll('a[download]')).toHaveLength(2))
   await closeScorecards()
   await openScorecards('冬季赛')
   expect(groups()).toHaveLength(0)
@@ -304,7 +388,14 @@ it('retains drafts on reopening and clears only the changed roster on reimport',
   await upload(workbook('另一位选手'), 3)
   expect([...groups()[0].querySelectorAll('input')].map(input => input.value)).toEqual(['', ''])
   expect([...groups()[1].querySelectorAll('input')].map(input => input.value)).toEqual(['20', '21'])
-  expect(groups()[1].querySelector('a').textContent).toBe('下载 PDF')
+  expect(groups()[1].querySelector('a[download$=".pdf"]').textContent).toBe('下载 PDF')
+  expect(groups()[1].querySelector('a[download$=".xlsx"]').textContent).toBe('下载核对表')
+  fill(groups()[1], 33)
+  await nextTick()
+  expect(groups()[1].querySelector('a[download$=".xlsx"]')).toBeNull()
+  action('生成本组核对表', groups()[1]).click()
+  await vi.waitFor(() => expect(groups()[1].querySelector('a[download$=".xlsx"]')).not.toBeNull())
+  expect(eliminationScorecardChecklist.mock.calls.map(call => call[1].ranges.gold)).toEqual([[20, 21], [33, 33]])
   expect(confirmButton().disabled).toBe(true)
   await upload(new File(['invalid'], '坏表.xlsx'))
   await vi.waitFor(() => expect(dialog().querySelector('[role=alert]')).not.toBeNull())
@@ -374,7 +465,7 @@ function teamWorkbook(first = '团甲选手') {
 }
 
 it('combines personal, team and mixed-team plans without merging matching bows or losing drafts', async () => {
-  const { downloads } = setupScorecards()
+  const { downloads, blobs } = setupScorecards()
   eliminationRounds.mockImplementation(async (_id, n, _signal, format) => ({
     participant_count: n, rounds: [format ? { ...gold, target_counts: [2] } : gold],
   }))
@@ -415,6 +506,8 @@ it('combines personal, team and mixed-team plans without merging matching bows o
   expect(document.activeElement).toBe(search)
   expect(groups()).toHaveLength(4)
   expect(groups()[0].querySelector('input').value).toBe('7')
+  expect(action('生成本组核对表', groups()[2])).toBeUndefined()
+  expect(action('生成本组核对表', groups()[3])).toBeUndefined()
   fill(groups()[2], 44)
   await nextTick()
   expect(action('生成本组 PDF', groups()[2]).disabled).toBe(true)
@@ -429,6 +522,9 @@ it('combines personal, team and mixed-team plans without merging matching bows o
   confirmButton().click()
   await vi.waitFor(() => expect(downloads.at(-1)).toMatch(/[.]zip$/))
   expect(eliminationScorecards.mock.calls.map(call => call[1].competition_format)).toEqual([undefined, undefined, 'team', 'mixed_team'])
+  expect(eliminationScorecardChecklist).toHaveBeenCalledTimes(2)
+  const files = await unzipScorecards(blobs.at(-1))
+  expect([...files.keys()].map(name => name.split('.').at(-1))).toEqual(['pdf', 'xlsx', 'pdf', 'xlsx', 'pdf', 'pdf'])
   expect(eliminationScorecards.mock.calls.at(-1)[1]).toMatchObject({ participant_count: 2, ranges: {gold: [16, 17]}, gender_group: 'mixed' })
   action('清除搜索').click()
   await nextTick()

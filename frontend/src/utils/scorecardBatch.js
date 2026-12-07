@@ -37,11 +37,12 @@ export function reconcileScorecardGroups(previous = [], planned = []) {
       return [round.key, Array.isArray(value) && value.length === 2 ? [...value] : ['', '']]
     }))
     return { ...group, key, rounds, ranges, pdf: unchanged ? old.pdf ?? null : null,
-      url: unchanged ? old.url ?? '' : '', error: unchanged ? old.error ?? '' : '' }
+      url: unchanged ? old.url ?? '' : '', checklist: unchanged ? old.checklist ?? null : null,
+      checklistUrl: unchanged ? old.checklistUrl ?? '' : '', error: unchanged ? old.error ?? '' : '' }
   })
 }
 
-// ZIP32, STORE method: PDFs are already compressed. Explicit UTF-8 filenames and
+// ZIP32, STORE method: PDF and XLSX files are already compressed. Explicit UTF-8 filenames and
 // general-purpose bit 11 avoid the existing XLSX CFB writer's ASCII-only names.
 const ZIP32_LIMIT = 0xffffffff
 const UTF8_FLAG = 0x0800

@@ -1,9 +1,11 @@
 """API integration: validate real 27-person draws without writing event data."""
+from io import BytesIO
 import re
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from openpyxl import load_workbook
 from sqlalchemy import create_engine, event as sql_event
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
@@ -172,3 +174,104 @@ def test_team_plan_excludes_byes_and_never_offers_a_shared_target(client, admin)
     assert [(item["key"], item["target_counts"]) for item in response.json()["rounds"]] == [
         ("1/16", [2]), ("1/8", [16]), ("1/4", [8]), ("1/2", [4]), ("bronze", [2]), ("gold", [2]),
     ]
+
+
+CHECKLIST_URL = "/api/events/42/elimination-scorecard-checklist"
+
+
+def test_checklist_matches_27_person_attachment_rows_without_calling_pdf(client, admin, payload, monkeypatch):
+    def no_pdf(*args, **kwargs):
+        pytest.fail("XLSX export must not call the PDF renderer")
+
+    monkeypatch.setattr(routes, "build_elimination_scorecards", no_pdf)
+    monkeypatch.setattr(routes, "build_team_elimination_scorecards", no_pdf)
+    # Reproduce the 27-person recurve group in the reference workbook. Supply
+    # the ranges in reverse order to ensure the columns, not JSON, fix the layout.
+    payload["ranges"] = {
+        "gold": [1, 2], "bronze": [3, 4], "1/2": [1, 4], "1/4": [1, 4],
+        "1/8": [1, 8], "1/16": [1, 11],
+    }
+    response = client.post(CHECKLIST_URL, headers=admin, json=payload)
+    assert response.status_code == 200, response.text[:180]
+    assert response.headers["content-type"] == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    assert response.headers["content-disposition"] == 'attachment; filename="elimination-scorecard-checklist-42.xlsx"'
+    assert response.headers["cache-control"] == "no-store"
+
+    with BytesIO(response.content) as stream:
+        workbook = load_workbook(stream)
+        assert len(workbook.sheetnames) == 1
+        sheet = workbook.active
+        assert sheet.calculate_dimension() == "A1:K27"
+        rows = list(sheet.values)
+        assert [row[:5] for row in rows] == [(rank, None, None, 0, 0) for rank in range(1, 28)]
+        assert rows[0][5:] == ("轮空", "1左", "1左", 1, 3, 1)
+        assert rows[1][5:] == ("轮空", "8右", "4右", 4, 4, 2)
+        assert rows[15][5:] == ("1右", "1右", "1左", 1, 3, 1)
+        assert rows[16][5:] == ("1左", "1右", "1左", 1, 3, 1)
+        assert rows[-1][5:] == ("8左", "6右", "3右", 3, 4, 2)
+        for row in sheet.iter_rows():
+            assert [cell.data_type for cell in row[3:]] == ["n", "n", "s", "s", "s", "n", "n", "n"]
+        workbook.close()
+    assert all(statement.lstrip().startswith("SELECT") for statement in client.app.state.statements)
+
+
+@pytest.mark.parametrize("count, ranges, last_row", [
+    (2, {"gold": [98, 99]}, (2, None, None, 0, 0, 0, 0, 0, 0, 0, 99)),
+    (3, {"1/2": [7, 7], "gold": [9, 9]}, (3, None, None, 0, 0, 0, 0, 0, "7左", 0, "9右")),
+    (128, {"1/64": [1, 64], "1/32": [10, 73], "1/16": [20, 35], "1/8": [30, 37],
+           "1/4": [40, 43], "1/2": [50, 51], "bronze": [60, 61], "gold": [70, 71]},
+     (128, None, None, "1右", 10, "20左", "30左", "40左", "50左", 60, 70)),
+])
+def test_checklist_preserves_all_round_columns_at_bracket_boundaries(client, admin, payload, count, ranges, last_row):
+    payload.update(competition_format="individual", participant_count=count, ranges=ranges)
+    response = client.post(CHECKLIST_URL, headers=admin, json=payload)
+    assert response.status_code == 200, response.text[:180]
+    workbook = load_workbook(BytesIO(response.content))
+    assert workbook.active.calculate_dimension() == f"A1:K{count}"
+    assert list(workbook.active.values)[-1] == last_row
+    workbook.close()
+
+
+def test_checklist_requires_admin_and_existing_event(client, admin, payload):
+    assert client.post(CHECKLIST_URL, json=payload).status_code == 401
+    assert client.post(CHECKLIST_URL, headers={"Authorization": "Bearer invalid"}, json=payload).status_code == 401
+    assert client.post("/api/events/404/elimination-scorecard-checklist", headers=admin, json=payload).status_code == 404
+
+
+@pytest.mark.parametrize("format_name", ["team", "mixed_team"])
+def test_checklist_rejects_team_formats_even_with_valid_team_ranges(client, admin, payload, format_name):
+    payload.update(competition_format=format_name, participant_count=2, ranges={"gold": [39, 40]})
+    response = client.post(CHECKLIST_URL, headers=admin, json=payload)
+    assert response.status_code == 422
+    assert "仅支持个人淘汰赛" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"bow_type": "unknown"},
+    {"distance": "unknown"},
+    {"gender_group": "other"},
+    {"participant_count": True},
+    {"participant_count": 129},
+    {"participant_count": 2, "ranges": {"gold": ["1", 2]}},
+    {"participant_count": 2, "ranges": {"gold": [98, 100]}},
+])
+def test_checklist_rejects_invalid_group_or_body(client, admin, payload, changes):
+    payload.update(changes)
+    assert client.post(CHECKLIST_URL, headers=admin, json=payload).status_code == 422
+
+
+@pytest.mark.parametrize("ranges, detail", [
+    ({"gold": [1, 2]}, "缺少轮次"),
+    ({"1/4": [1, 1], "1/2": [1, 1], "gold": [1, 2]}, "本场未开赛轮次"),
+    ({"1/2": [1, 3], "gold": [1, 2]}, "1/2 当前区间共3靶"),
+    ({"1/2": [2, 1], "gold": [1, 2]}, "1/2 靶号必须为1–99的升序闭区间"),
+])
+def test_checklist_applies_bracket_range_validation(client, admin, payload, ranges, detail, monkeypatch):
+    def no_workbook(*args, **kwargs):
+        pytest.fail("Invalid bracket reached the XLSX builder")
+
+    monkeypatch.setattr(routes, "build_elimination_scorecard_checklist", no_workbook)
+    payload.update(participant_count=3, ranges=ranges)
+    response = client.post(CHECKLIST_URL, headers=admin, json=payload)
+    assert response.status_code == 422
+    assert detail in response.json()["detail"]

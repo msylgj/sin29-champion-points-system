@@ -78,7 +78,7 @@ import { useRouter } from 'vue-router'
 import { eventAPI } from '@/api'
 import AppConfirmDialog from '@/components/AppConfirmDialog.vue'
 import ScorecardDialog from '@/components/ScorecardDialog.vue'
-import { releasePdfUrl } from '@/utils/scorecardDownload'
+import { releaseDownloadUrl } from '@/utils/scorecardDownload'
 import { deleteScorecardDraft } from '@/utils/scorecardDraftStorage'
 
 const router = useRouter()
@@ -119,8 +119,8 @@ function getScorecardState(eventId) {
 function discardScorecardState(eventId) {
   const state = scorecardStates.get(eventId)
   if (!state) return
-  for (const url of [state.rankingUrl, state.zipUrl, ...state.groups.map(group => group.url)]) {
-    if (url) releasePdfUrl(url)
+  for (const url of [state.rankingUrl, state.zipUrl, ...state.groups.flatMap(group => [group.url, group.checklistUrl])]) {
+    if (url) releaseDownloadUrl(url)
   }
   scorecardStates.delete(eventId)
 }

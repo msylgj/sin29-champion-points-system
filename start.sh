@@ -11,7 +11,10 @@ fi
 compose_for_mode "${mode:-1}"
 if [[ "$mode" == prod || "$mode" == 2 ]]; then
   printf '生产模式使用已发布镜像，请先配置镜像命名空间与标签。\n'
+  "${compose[@]}" up -d
+else
+  # The bind mount picks up source changes, not newly added Python packages.
+  "${compose[@]}" up -d --build
 fi
-"${compose[@]}" up -d
 "${compose[@]}" ps
 printf '已提交启动请求；请根据容器状态与日志确认服务可用。\n查看日志：%s logs -f\n' "${compose[*]}"

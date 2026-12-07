@@ -32,7 +32,7 @@
         <h4>淘汰赛配置（{{ state.groups.length }} 组）</h4>
         <p v-if="!state.groups.length">站位表中没有可用的淘汰赛分组。</p>
         <template v-else>
-          <p>已填好 {{ readyGroups }} / {{ playable.length }} 组。请逐轮填写 1–99 的起止靶位，全部完成后可打包下载 ZIP。</p>
+          <p>已填好 {{ readyGroups }} / {{ playable.length }} 组。请逐轮填写 1–99 的起止靶位；全部完成后可将手卡和个人核对表打包下载 ZIP。</p>
           <div class="group-search">
             <label class="group-search-field">搜索淘汰赛分组
               <input ref="searchInput" v-model="groupQuery" type="search" placeholder="例如：A组 30米 反曲弓 女子" :disabled="!!operation" @keydown.enter="locateGroup">
@@ -58,8 +58,14 @@
               </fieldset>
             </div>
             <div class="actions">
-              <button type="button" :disabled="!!operation || !validGroup(group)" @click="generateSingle(group)">生成本组 PDF</button>
-              <a v-if="group.url" :href="group.url" :download="groupFilename(group)">下载 PDF</a>
+              <div class="generate-actions">
+                <button type="button" :disabled="!!operation || !validGroup(group)" @click="generateSingle(group, PDF)">生成本组 PDF</button>
+                <button v-if="!teamFormat(group)" type="button" :disabled="!!operation || !validGroup(group)" @click="generateSingle(group, CHECKLIST)">生成本组核对表</button>
+              </div>
+              <div v-if="group.url || group.checklistUrl" class="download-actions">
+                <a v-if="group.url" :href="group.url" :download="groupFilename(group, PDF)">下载 PDF</a>
+                <a v-if="!teamFormat(group) && group.checklistUrl" :href="group.checklistUrl" :download="groupFilename(group, CHECKLIST)">下载核对表</a>
+              </div>
             </div>
             <p v-if="group.error" class="error" role="alert">{{ group.error }}</p>
           </template>
@@ -77,7 +83,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { dictionaryAPI, eventAPI } from '@/api'
 import AppConfirmDialog from './AppConfirmDialog.vue'
-import { createPdfUrl, pdfErrorMessage, releasePdfUrl, startPdfDownload } from '@/utils/scorecardDownload'
+import { createScorecardUrl, scorecardErrorMessage, releaseDownloadUrl, startDownload } from '@/utils/scorecardDownload'
 import { loadScorecardDraft, saveScorecardWorkbook, saveScorecardConfiguration } from '@/utils/scorecardDraftStorage'
 import { filterScorecardGroups, indexScorecardDivisions, sortScorecardGroups } from '@/utils/scorecardGroupIndex'
 
@@ -98,7 +104,13 @@ let disposed = false
 
 const GROUP_NAMES = { men: '男子组', women: '女子组', mixed: '混合组' }
 const ROUND_KEYS = new Set(['1/64', '1/32', '1/16', '1/8', '1/4', '1/2', 'bronze', 'gold'])
+const PDF = { blobKey: 'pdf', urlKey: 'url', mimeType: 'application/pdf', label: '手卡 PDF',
+  extension: '.pdf', suffix: '淘汰赛手卡', request: eventAPI.eliminationScorecards }
+const CHECKLIST = { blobKey: 'checklist', urlKey: 'checklistUrl', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  label: '核对表', extension: '.xlsx', suffix: '个人淘汰赛手卡核对表', request: eventAPI.eliminationScorecardChecklist }
 const teamFormat = group => group.format === 'team' || group.format === 'mixed_team' ? group.format : undefined
+const groupArtifacts = group => teamFormat(group) ? [PDF] : [PDF, CHECKLIST]
+const artifactUrls = groups => groups.flatMap(group => [group.url, group.checklistUrl]).filter(Boolean)
 const planKey = group => (teamFormat(group) || 'individual') + ':' + group.participantCount
 const countHint = round => '需要 ' + round.target_counts.join(' 或 ') + ' 个靶位' +
   (round.target_counts[0] > 99 ? '（超出 1–99 的靶号范围）' : round.target_counts[1] > 99 ? '（后者超出 1–99，仅可共靶）' : '') + '。'
@@ -137,14 +149,14 @@ function clearGroupSearch() {
 }
 const readyGroups = computed(() => playable.value.filter(validGroup).length)
 const canBatch = computed(() => state.planned && playable.value.length > 0 && readyGroups.value === playable.value.length)
-function groupFilename(group) {
+function groupFilename(group, artifact) {
   const suffix = teamFormat(group) || GROUP_NAMES[group.genderGroup]
   const formatLabel = suffix === 'team' ? '团体' : suffix === 'mixed_team' ? '混双' : suffix
   const name = group.label.includes(formatLabel) ? group.label : group.label + '_' + formatLabel
-  return (eventName.value + '_' + name + '_淘汰赛手卡.pdf').replace(/[<>:"/\\|?*]/g, '_')
+  return (eventName.value + '_' + name + '_' + artifact.suffix + artifact.extension).replace(/[<>:"/\\|?*]/g, '_')
 }
 function clearUrl(owner, key) {
-  if (owner[key]) releasePdfUrl(owner[key])
+  if (owner[key]) releaseDownloadUrl(owner[key])
   owner[key] = ''
 }
 function setRange(group, key, position, input) {
@@ -152,15 +164,17 @@ function setRange(group, key, position, input) {
   const value = input.value === '' ? '' : input.valueAsNumber
   if (Object.is(group.ranges[key][position], value)) return
   group.ranges[key][position] = value
-  clearUrl(group, 'url')
-  group.pdf = null
+  for (const artifact of groupArtifacts(group)) {
+    clearUrl(group, artifact.urlKey)
+    group[artifact.blobKey] = null
+  }
   group.error = ''
   clearUrl(state, 'zipUrl')
   void persistDraft()
 }
 
 function snapshotConfiguration() {
-  // Store the plain draft, not Vue proxies, transient errors, generated PDFs or their URLs.
+  // Store the plain draft, not Vue proxies, transient errors, generated files or their URLs.
   const groups = state.groups.map(({ key, format, bowType, distance, genderGroup, label, participantCount, fingerprint, rounds, ranges }) => ({
     key, format, bowType, distance, genderGroup, label, participantCount, fingerprint, rounds, ranges,
   }))
@@ -198,7 +212,7 @@ async function restoreDraft() {
         state.pages = workbook.pages ?? []
         state.sourceGroups = workbook.sourceGroups ?? []
         state.teamSourceGroups = workbook.teamSourceGroups ?? []
-        state.groups = (configuration?.groups ?? []).map(group => ({ ...group, pdf: null, url: '', error: '' }))
+        state.groups = (configuration?.groups ?? []).map(group => ({ ...group, pdf: null, url: '', checklist: null, checklistUrl: '', error: '' }))
         state.planned = configuration?.planned === true
         state.workbookSaved = true
       }
@@ -227,7 +241,7 @@ async function run(label, work) {
   try { await work(controller.signal) }
   catch (reason) {
     if (!disposed) {
-      const message = await pdfErrorMessage(reason)
+      const message = await scorecardErrorMessage(reason)
       if (!disposed) error.value = message
     }
   } finally {
@@ -260,8 +274,8 @@ async function planGroups(signal) {
     const { reconcileScorecardGroups } = await import('@/utils/scorecardBatch')
     if (disposed) return
     const next = reconcileScorecardGroups(state.groups, sourceGroups.map(group => ({ ...group, rounds: plans.get(planKey(group)) ?? [] })))
-    const kept = new Set(next.map(group => group.url).filter(Boolean))
-    for (const group of state.groups) if (group.url && !kept.has(group.url)) releasePdfUrl(group.url)
+    const kept = new Set(artifactUrls(next))
+    for (const url of artifactUrls(state.groups)) if (!kept.has(url)) releaseDownloadUrl(url)
     state.groups = next
     state.planned = true
     state.planError = ''
@@ -307,45 +321,49 @@ function chooseWorkbook(event, isTeam) {
   })
 }
 function bestEffortDownload(url, filename) {
-  try { startPdfDownload(url, filename) } catch { /* Keep the manual link when the browser blocks an automatic download. */ }
+  try { startDownload(url, filename) } catch { /* Keep the manual link when the browser blocks an automatic download. */ }
 }
 function generateRanking() {
   if (!state.pages.length) return
   return run('正在生成排位记分纸…', async signal => {
     const blob = await eventAPI.rankingScorecards(props.event.id, { pages: state.pages }, signal)
     if (disposed) return
-    const url = createPdfUrl(blob)
+    const url = createScorecardUrl(blob, PDF.mimeType, '排位 PDF')
     clearUrl(state, 'rankingUrl')
     state.rankingUrl = url
     bestEffortDownload(url, eventName.value + '_排位记分纸.pdf')
   })
 }
-async function getGroupPdf(group, signal) {
-  if (group.pdf) return true
-  group.error = ''
+async function getGroupArtifact(group, artifact, signal) {
+  if (disposed) return false
+  if (group[artifact.blobKey]) return true
   try {
-    const blob = await eventAPI.eliminationScorecards(props.event.id, {
+    const blob = await artifact.request(props.event.id, {
       bow_type: group.bowType, distance: group.distance, gender_group: group.genderGroup,
       participant_count: group.participantCount,
       ...(teamFormat(group) ? { competition_format: teamFormat(group) } : {}),
       ranges: Object.fromEntries(group.rounds.map(round => [round.key, [...group.ranges[round.key]]])),
     }, signal)
     if (disposed) return false
-    group.url = createPdfUrl(blob)
-    group.pdf = blob
+    group[artifact.urlKey] = createScorecardUrl(blob, artifact.mimeType, artifact.label)
+    group[artifact.blobKey] = blob
     return true
   } catch (reason) {
     if (!disposed) {
-      const message = await pdfErrorMessage(reason)
-      if (!disposed) group.error = message
+      const message = await scorecardErrorMessage(reason, '生成失败，请重试。')
+      if (!disposed) group.error = [group.error, artifact.label + '：' + message].filter(Boolean).join('；')
     }
     return false
   }
 }
-function generateSingle(group) {
-  if (!state.planned || !validGroup(group)) return
-  return run('正在生成 ' + group.label + ' 手卡…', async signal => {
-    if (await getGroupPdf(group, signal) && !disposed) bestEffortDownload(group.url, groupFilename(group))
+function generateSingle(group, artifact) {
+  if (!state.planned || !validGroup(group) || !groupArtifacts(group).includes(artifact)) return
+  return run('正在生成 ' + group.label + ' ' + artifact.label + '…', async signal => {
+    group.error = ''
+    if (await getGroupArtifact(group, artifact, signal) && !disposed) {
+      bestEffortDownload(group[artifact.urlKey], groupFilename(group, artifact))
+    }
+    if (artifact === PDF && !teamFormat(group)) await getGroupArtifact(group, CHECKLIST, signal)
   })
 }
 function generateBatch() {
@@ -354,13 +372,19 @@ function generateBatch() {
     if (state.zipUrl) { bestEffortDownload(state.zipUrl, zipFilename.value); return }
     const groups = playable.value
     const entries = []
+    let failed = false
     for (const [index, group] of groups.entries()) {
       if (disposed) return
       operation.value = '正在处理淘汰赛手卡 ' + (index + 1) + ' / ' + groups.length + '：' + group.label
-      if (await getGroupPdf(group, signal)) entries.push({ name: groupFilename(group), blob: group.pdf })
+      group.error = ''
+      for (const artifact of groupArtifacts(group)) {
+        if (await getGroupArtifact(group, artifact, signal)) {
+          entries.push({ name: groupFilename(group, artifact), blob: group[artifact.blobKey] })
+        } else failed = true
+      }
     }
     if (disposed) return
-    if (entries.length !== groups.length) throw new Error('有分组生成失败。成功的 PDF 可以单独下载；请重试后下载全部 ZIP。')
+    if (failed) throw new Error('有文件生成失败。已生成的文件可以单独下载；请重试后下载全部 ZIP。')
     operation.value = '正在打包全部淘汰赛手卡…'
     const { buildScorecardZip } = await import('@/utils/scorecardBatch')
     const blob = await buildScorecardZip(entries)
@@ -422,7 +446,12 @@ onBeforeUnmount(() => { disposed = true; controller?.abort() })
 .round-inputs input:disabled { opacity: .65; }
 @container scorecard-group (max-width: 620px) { .rounds { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @container scorecard-group (max-width: 400px) { .rounds { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.actions { display: grid; justify-items: start; row-gap: 10px; }
+.generate-actions, .download-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px;
+  min-inline-size: 0; max-inline-size: 100%;
+}
+.generate-actions > button { flex: 0 0 auto; box-sizing: border-box; max-inline-size: 100%; min-block-size: 36px; margin: 0; }
 .scorecard-content button { border: 1px solid #b8c6ee; border-radius: 5px; padding: 6px 10px; background: #eef2ff; color: #253c81; cursor: pointer; }
 .scorecard-content button:disabled { opacity: .55; cursor: not-allowed; }
 .scorecard-content a { color: #294fb5; }
