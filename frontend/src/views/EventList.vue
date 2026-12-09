@@ -56,7 +56,7 @@
     <ScorecardDialog v-if="scorecard" :event="scorecard.event"
       :state="getScorecardState(scorecard.event.id)" :opener="scorecard.opener" @close="scorecard = null" />
     <AppConfirmDialog :open="!!deleteTarget" title="删除赛事"
-      :message="deleteTarget ? '删除赛事将同步清理对应的报名信息、成绩和赛事配置，且无法撤销。是否确定要删除「' + deleteTarget.name + '」？' : ''"
+      :message="deleteTarget ? '删除赛事将同步清理对应的报名信息、成绩、赛事配置和记分纸草稿，且无法撤销。是否确定要删除「' + deleteTarget.name + '」？' : ''"
       confirm-text="确定" danger :busy="deleting" :confirm-disabled="!canDelete"
       :return-focus="deleteTarget?.opener" :fallback-focus="createButton"
       @confirm="confirmDelete" @cancel="cancelDelete">
@@ -79,7 +79,6 @@ import { eventAPI } from '@/api'
 import AppConfirmDialog from '@/components/AppConfirmDialog.vue'
 import ScorecardDialog from '@/components/ScorecardDialog.vue'
 import { releaseDownloadUrl } from '@/utils/scorecardDownload'
-import { deleteScorecardDraft } from '@/utils/scorecardDraftStorage'
 
 const router = useRouter()
 const pageSize = 20
@@ -109,8 +108,8 @@ function openScorecard(event, opener) {
 function getScorecardState(eventId) {
   if (!scorecardStates.has(eventId)) {
     scorecardStates.set(eventId, reactive({
-      file: null, teamFile: null, pages: [], sourceGroups: [], teamSourceGroups: [], groups: [], planned: false, planError: '', rankingUrl: '', zipUrl: '',
-      draftLoaded: false, workbookSaved: false, pendingSaves: 0, storageError: '', saveRevision: 0,
+      file: null, teamFile: null, pages: [], sourceGroups: [], teamSourceGroups: [], groups: [], planned: false, rankingUrl: '', zipUrl: '',
+      revision: null, dirty: false, saving: false, storageError: '', loadFailed: false, conflict: false,
     }))
   }
   return scorecardStates.get(eventId)
@@ -150,8 +149,6 @@ async function confirmDelete() {
   } finally {
     deleting.value = false
   }
-  // The server deletion succeeded; only then remove the matching browser draft.
-  void deleteScorecardDraft(id).catch(() => {})
   if (disposed) return
   discardScorecardState(id)
   events.value = events.value.filter(event => event.id !== id)
@@ -183,9 +180,19 @@ async function loadEvents(targetPage) {
 }
 
 const openEvent = (path, id) => router.push({ path, query: { event_id: String(id) } })
-onMounted(() => loadEvents(1))
+function warnBeforeUnload(event) {
+  if ([...scorecardStates.values()].some(state => state.dirty || state.saving)) {
+    event.preventDefault()
+    event.returnValue = true
+  }
+}
+onMounted(() => {
+  window.addEventListener('beforeunload', warnBeforeUnload)
+  void loadEvents(1)
+})
 onBeforeUnmount(() => {
   disposed = true
+  window.removeEventListener('beforeunload', warnBeforeUnload)
   for (const eventId of scorecardStates.keys()) discardScorecardState(eventId)
 })
 </script>

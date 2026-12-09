@@ -360,6 +360,17 @@ CHECK 约束：
 - 只允许删除无后继的非初始最新版本，删除及将前版的 `end_key` 恢复为 `NULL` 在同一事务完成。发布和删除按一致顺序锁记录并检查版本。
 - 规则选择依据赛事年度和赛季；积分明细返回 `scoring_rule_id` 和 `scoring_rule_name`。组别映射随快照保存，不受字典后续修改影响。
 
+### 4.6 scorecard_drafts
+
+用途：每场赛事保存一份管理员共享的记分纸草稿。`event_id` 为主键并引用 `events.id`，删除赛事时同步删除草稿。
+
+- `station_filename`、`station_data`：站位表的原文件名和 XLSX 二进制。
+- `team_filename`、`team_data`：团混队伍表的原文件名和 XLSX 二进制。
+- `groups`：分组、名单指纹和靶位区间的 JSON，允许暂存尚未填完整的区间。
+- `revision`：每次更新递增，用于拒绝陈旧写入，避免不同设备互相覆盖。
+
+草稿随数据库一起备份和恢复；不保存浏览器中的表格解析结果、生成的 PDF、核对表或 ZIP。
+
 ## 5. 表关系
 
 ### 5.1 events 与 event_configurations

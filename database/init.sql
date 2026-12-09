@@ -127,6 +127,19 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_event_year_season ON events(year, season);
 
 -- ============================================================================
+-- 管理员记分纸草稿，每个赛事最多一份，工作簿保存原始字节。
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS scorecard_drafts (
+    event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    revision BIGINT NOT NULL CONSTRAINT ck_scorecard_drafts_revision CHECK (revision > 0),
+    groups JSON NOT NULL,
+    station_filename VARCHAR(255),
+    team_filename VARCHAR(255),
+    station_data BYTEA,
+    team_data BYTEA
+);
+
+-- ============================================================================
 -- 赛事报名表 (event_registrations)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS event_registrations (

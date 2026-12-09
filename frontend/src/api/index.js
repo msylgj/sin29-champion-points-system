@@ -93,6 +93,9 @@ export const eventAPI = {
   eliminationRounds: (id, participantCount, signal, format) => api.get(`/events/${id}/elimination-rounds`, { params: { participant_count: participantCount, ...(format ? { competition_format: format } : {}) }, signal }),
   eliminationScorecards: (id, data, signal) => api.post(`/events/${id}/elimination-scorecards`, data, { responseType: 'blob', timeout: 60000, signal }),
   eliminationScorecardChecklist: (id, data, signal) => api.post(`/events/${id}/elimination-scorecard-checklist`, data, { responseType: 'blob', timeout: 60000, signal }),
+  getScorecardDraft: (id, signal) => api.get(`/events/${id}/scorecard-draft`, { signal, preserveStatus: true }),
+  getScorecardDraftWorkbook: (id, kind, revision, signal) => api.get(`/events/${id}/scorecard-draft/workbooks/${kind}`, { params: { revision }, responseType: 'blob', timeout: 60000, signal, preserveStatus: true }),
+  saveScorecardDraft: (id, data, signal) => api.put(`/events/${id}/scorecard-draft`, data, { timeout: 60000, signal, preserveStatus: true }),
   createWithConfigs: (data) => api.post('/events/with-configs', data)
 }
 

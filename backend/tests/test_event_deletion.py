@@ -15,12 +15,13 @@ from app.models.event import Event
 from app.models.event_configuration import EventConfiguration
 from app.models.event_registration import EventRegistration
 from app.models.score import Score
+from app.models.scorecard_draft import ScorecardDraft
 from app.models.scoring_rule import ScoringRule
 from app.routers.events import EventDeletionConfirmation, delete_event, router
 from app.security import create_admin_access_token
 
 
-MODELS = (Event, EventRegistration, Score, EventConfiguration, ScoringRule)
+MODELS = (Event, EventRegistration, Score, EventConfiguration, ScorecardDraft, ScoringRule)
 TARGET = 41
 CONFIRMATION = "2026年春季赛"
 
@@ -69,6 +70,7 @@ def populated(db):
     for identifier, year, season in [(41, 2026, "春季赛"), (42, 2026, "夏季赛"), (43, 2025, "春季赛"), (44, 2027, "春季赛")]:
         db.add(Event(id=identifier, year=year, season=season))
         db.flush()
+        db.add(ScorecardDraft(event_id=identifier, revision=1, groups=[], station_filename="靶位.xlsx", station_data=b"workbook"))
         for index, distance in enumerate(("18m", "30m")):
             db.add_all([
                 EventRegistration(year=year, season=season, name="同名选手", club=f"俱乐部{identifier}", distance=distance,
@@ -90,7 +92,7 @@ def snapshot(db):
     return {
         model.__tablename__: [
             {column.name: deepcopy(getattr(row, column.name)) for column in model.__table__.columns}
-            for row in db.query(model).order_by(model.id).all()
+            for row in db.query(model).order_by(*model.__table__.primary_key.columns).all()
         ]
         for model in MODELS
     }
@@ -109,7 +111,7 @@ def test_delete_cascades_explicitly_and_isolates_same_year_other_season_and_othe
     after = snapshot(db)
     assert after["events"] == [row for row in before["events"] if row["id"] != TARGET]
     assert after["event_registrations"] == [row for row in before["event_registrations"] if (row["year"], row["season"]) != (2026, "春季赛")]
-    for table in ("scores", "event_configurations"):
+    for table in ("scores", "event_configurations", "scorecard_drafts"):
         assert after[table] == [row for row in before[table] if row["event_id"] != TARGET]
     assert after["scoring_rules"] == before["scoring_rules"]
     assert client.get(f"/api/events/{TARGET}", headers=headers).status_code == 404
@@ -125,7 +127,7 @@ def test_empty_event_can_be_deleted_without_touching_other_facts(client, headers
     assert response.status_code == 204
     after = snapshot(db)
     assert after["events"] == [row for row in before["events"] if row["id"] != 99]
-    for table in ("event_registrations", "scores", "event_configurations", "scoring_rules"):
+    for table in ("event_registrations", "scores", "event_configurations", "scorecard_drafts", "scoring_rules"):
         assert after[table] == before[table]
 
 
@@ -168,11 +170,14 @@ def test_deletion_requires_admin_authentication(client, db, populated, authoriza
     assert snapshot(db) == before
 
 
-@pytest.mark.parametrize("stage", ["registrations", "scores", "configurations", "event", "commit", "integrity", "event_cas"])
+@pytest.mark.parametrize("stage", ["registrations", "scores", "configurations", "drafts", "event", "commit", "integrity", "event_cas"])
 def test_any_deletion_or_commit_failure_rolls_back_every_related_table(db, populated, monkeypatch, stage):
     before = snapshot(db)
     original_delete, original_commit = Query.delete, db.commit
-    stages = {EventRegistration: "registrations", Score: "scores", EventConfiguration: "configurations", Event: "event"}
+    stages = {
+        EventRegistration: "registrations", Score: "scores", EventConfiguration: "configurations",
+        ScorecardDraft: "drafts", Event: "event",
+    }
 
     def fail_delete(query, *args, **kwargs):
         model = query.column_descriptions[0]["entity"]
@@ -231,10 +236,13 @@ def test_locks_current_event_before_scoped_deletes_and_commits_once(db, engine, 
     assert "FOR UPDATE" in locked[0]
     assert "events.id =" in locked[0]
     assert commits == [True]
-    assert [statement.split()[2] for statement, _params in executed if statement.startswith("DELETE")] == ["event_registrations", "scores", "event_configurations", "events"]
+    assert [statement.split()[2] for statement, _params in executed if statement.startswith("DELETE")] == [
+        "event_registrations", "scores", "event_configurations", "scorecard_drafts", "events",
+    ]
     assert next(parameters for statement, parameters in executed if statement.startswith("DELETE FROM event_registrations")) == (2026, "春季赛")
     assert next(parameters for statement, parameters in executed if statement.startswith("DELETE FROM scores")) == (TARGET,)
     assert next(parameters for statement, parameters in executed if statement.startswith("DELETE FROM event_configurations")) == (TARGET,)
+    assert next(parameters for statement, parameters in executed if statement.startswith("DELETE FROM scorecard_drafts")) == (TARGET,)
     assert next(parameters for statement, parameters in executed if statement.startswith("DELETE FROM events")) == (TARGET, 2026, "春季赛")
     assert not any("scoring_rules" in statement for statement, _params in executed)
 

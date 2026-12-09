@@ -9,25 +9,32 @@
         <div class="workbook-inputs">
           <div class="workbook">
             <label class="workbook">上传站位表（.xlsx）
-              <input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" :disabled="!!operation" @change="chooseWorkbook($event, false)">
+              <input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" :disabled="uploadLocked" @change="chooseWorkbook($event, false)">
             </label>
             <p v-if="state.file">已导入：{{ state.file.name }} · 排位记分纸 {{ state.pages.length }} 页</p>
           </div>
           <div class="workbook">
             <label class="workbook">上传团混队伍表（.xlsx）
-              <input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" :disabled="!!operation" @change="chooseWorkbook($event, true)">
+              <input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" :disabled="uploadLocked" @change="chooseWorkbook($event, true)">
             </label>
             <p v-if="state.teamFile">已导入：{{ state.teamFile.name }} · {{ state.teamSourceGroups.length }} 组</p>
           </div>
         </div>
-        <p v-if="state.pendingSaves" role="status">正在保存本地草稿…</p>
-        <p v-else-if="state.storageError" class="error" role="alert">{{ state.storageError }}</p>
-        <p v-else-if="state.file || state.teamFile" class="storage-note">草稿已保存到此浏览器，刷新后可继续填写。</p>
+        <p v-if="state.saving" role="status">正在保存到服务器…</p>
+        <div v-else-if="state.storageError" class="draft-feedback">
+          <p class="error" role="alert">{{ state.storageError }}</p>
+          <button v-if="state.loadFailed || state.conflict" type="button" :disabled="!!operation" @click="reloadDraft">{{ state.dirty ? '放弃未保存修改并重新读取' : '重新读取服务器草稿' }}</button>
+          <button v-else-if="state.dirty" type="button" :disabled="!!operation" @click="persistRanges">重试保存</button>
+        </div>
+        <p v-else-if="state.file || state.teamFile" class="storage-note">已保存到服务器，可在其他浏览器继续填写。</p>
+        <div v-if="legacyDraft && state.revision === 0 && !state.conflict" class="draft-feedback">
+          <p class="storage-note">此浏览器有旧草稿：{{ legacyFiles.map(file => file.name).join('、') }}。确认属于当前赛事后，可迁移到服务器。</p>
+          <button type="button" :disabled="uploadLocked" @click="migrateLegacyDraft">迁移此浏览器的旧草稿</button>
+        </div>
         <a v-if="state.rankingUrl" :href="state.rankingUrl" :download="eventName + '_排位记分纸.pdf'">下载排位记分纸 PDF</a>
       </section>
       <p v-if="operation" role="status" class="progress">{{ operation }}</p>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
-      <p v-if="state.planError" class="error" role="alert">{{ state.planError }} <button type="button" :disabled="!!operation" @click="retryPlan">重试计算轮次</button></p>
       <section v-if="state.planned" class="scorecard-section" aria-label="淘汰赛配置">
         <h4>淘汰赛配置（{{ state.groups.length }} 组）</h4>
         <p v-if="!state.groups.length">站位表中没有可用的淘汰赛分组。</p>
@@ -48,7 +55,7 @@
           <p v-else-if="group.participantCount > 128" class="error">超过 128 {{ teamFormat(group) ? '队' : '人' }}，无法生成，请修正上传表格。</p>
           <template v-else>
             <div class="rounds">
-              <fieldset v-for="round in group.rounds" :key="round.key" :class="{ 'main-round-start': round.key === '1/16' }" :disabled="!!operation">
+              <fieldset v-for="round in group.rounds" :key="round.key" :class="{ 'main-round-start': round.key === '1/16' }" :disabled="editLocked">
                 <legend>{{ round.label }}</legend>
                 <div class="round-inputs">
                   <label>起始靶位<input :value="group.ranges[round.key][0]" :aria-label="round.label + '起始靶位'" type="number" min="1" max="99" step="1" inputmode="numeric" @input="setRange(group, round.key, 0, $event.target)"></label>
@@ -80,11 +87,11 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { dictionaryAPI, eventAPI } from '@/api'
 import AppConfirmDialog from './AppConfirmDialog.vue'
 import { createScorecardUrl, scorecardErrorMessage, releaseDownloadUrl, startDownload } from '@/utils/scorecardDownload'
-import { loadScorecardDraft, saveScorecardWorkbook, saveScorecardConfiguration } from '@/utils/scorecardDraftStorage'
+import { encodeScorecardWorkbook, loadLegacyScorecardDraft } from '@/utils/scorecardDraftStorage'
 import { filterScorecardGroups, indexScorecardDivisions, sortScorecardGroups } from '@/utils/scorecardGroupIndex'
 
 const props = defineProps({ event: { type: Object, required: true }, state: { type: Object, required: true }, opener: { type: Object, default: null } })
@@ -99,7 +106,12 @@ const groupQuery = ref('')
 const divisionDictionary = ref([])
 const searchInput = ref(null)
 const groupCards = new Map()
+const legacyDraft = shallowRef(null)
+const legacyFiles = computed(() => [legacyDraft.value?.workbook?.file, legacyDraft.value?.workbook?.teamFile].filter(Boolean))
+const editLocked = computed(() => !!operation.value || state.revision === null || state.loadFailed || state.conflict)
+const uploadLocked = computed(() => editLocked.value || state.saving || state.dirty)
 let controller
+let pendingRangeSave
 let disposed = false
 
 const GROUP_NAMES = { men: '男子组', women: '女子组', mixed: '混合组' }
@@ -160,8 +172,10 @@ function clearUrl(owner, key) {
   owner[key] = ''
 }
 function setRange(group, key, position, input) {
-  if (operation.value) return
-  const value = input.value === '' ? '' : input.valueAsNumber
+  if (editLocked.value) return
+  const numeric = input.valueAsNumber
+  const value = Number.isFinite(numeric) && Math.abs(numeric) <= 1_000_000 ? numeric : ''
+  if (value === '' && input.value !== '') input.value = ''
   if (Object.is(group.ranges[key][position], value)) return
   group.ranges[key][position] = value
   for (const artifact of groupArtifacts(group)) {
@@ -170,58 +184,112 @@ function setRange(group, key, position, input) {
   }
   group.error = ''
   clearUrl(state, 'zipUrl')
-  void persistDraft()
+  state.dirty = true
+  void persistRanges()
 }
 
-function snapshotConfiguration() {
-  // Store the plain draft, not Vue proxies, transient errors, generated files or their URLs.
-  const groups = state.groups.map(({ key, format, bowType, distance, genderGroup, label, participantCount, fingerprint, rounds, ranges }) => ({
-    key, format, bowType, distance, genderGroup, label, participantCount, fingerprint, rounds, ranges,
+function draftGroups(groups) {
+  return groups.map(({ format, bowType, distance, genderGroup, participantCount, fingerprint, ranges }) => ({
+    format: format || 'individual', bowType, distance, genderGroup, participantCount, fingerprint,
+    ranges: Object.fromEntries(Object.entries(ranges).map(([key, pair]) => [key, [...pair]])),
   }))
-  return JSON.parse(JSON.stringify({ groups, planned: state.planned }))
 }
-async function persistDraft(includeWorkbook = !state.workbookSaved) {
-  if (!state.file && !state.teamFile) return
-  const attempt = ++state.saveRevision
-  state.pendingSaves++
-  try {
-    const configuration = snapshotConfiguration()
-    if (includeWorkbook) {
-      const parsed = JSON.parse(JSON.stringify({ pages: state.pages, sourceGroups: state.sourceGroups, teamSourceGroups: state.teamSourceGroups }))
-      await saveScorecardWorkbook(props.event.id, { ...parsed, file: state.file, teamFile: state.teamFile }, configuration)
-      state.workbookSaved = true
-    } else {
-      await saveScorecardConfiguration(props.event.id, configuration)
-    }
-    if (attempt === state.saveRevision) state.storageError = ''
-  } catch {
-    if (attempt === state.saveRevision) state.storageError = '无法保存到当前浏览器，刷新可能丢失当前修改。'
-  } finally {
-    state.pendingSaves--
+
+function checkedDraft(draft) {
+  if (!Number.isSafeInteger(draft?.revision) || draft.revision < 0 || !Array.isArray(draft.groups) ||
+      ![draft.station_filename, draft.team_filename].every(name => name === null || (typeof name === 'string' && name.length))) {
+    throw new Error('服务器返回的记分纸草稿无效。')
   }
+  return draft
 }
-async function restoreDraft() {
-  if (!state.draftLoaded) {
-    try {
-      const draft = await loadScorecardDraft(props.event.id)
-      if (disposed) return
-      if (draft) {
-        const { workbook, configuration } = draft
-        state.file = workbook.file ?? null
-        state.teamFile = workbook.teamFile ?? null
-        state.pages = workbook.pages ?? []
-        state.sourceGroups = workbook.sourceGroups ?? []
-        state.teamSourceGroups = workbook.teamSourceGroups ?? []
-        state.groups = (configuration?.groups ?? []).map(group => ({ ...group, pdf: null, url: '', checklist: null, checklistUrl: '', error: '' }))
-        state.planned = configuration?.planned === true
-        state.workbookSaved = true
+
+async function writeDraft(groups, workbooks, signal) {
+  const revision = state.revision
+  const saved = checkedDraft(await eventAPI.saveScorecardDraft(props.event.id, {
+    revision, groups: draftGroups(groups), ...(workbooks ? { workbooks } : {}),
+  }, signal))
+  if (saved.revision !== revision + 1) throw new Error('服务器返回的草稿版本无效。')
+  return saved.revision
+}
+
+function showDraftConflict() {
+  state.conflict = true
+  state.storageError = '服务器上的草稿已更新，未覆盖其他设备的修改。请重新读取服务器草稿。'
+}
+
+function persistRanges() {
+  if (pendingRangeSave || !state.dirty || state.conflict || state.loadFailed) return pendingRangeSave
+  state.saving = true
+  pendingRangeSave = (async () => {
+    // Serialize writes so late responses cannot overwrite more recent input. Edits made
+    // while a save is in flight are coalesced into the next snapshot.
+    while (state.dirty) {
+      state.dirty = false
+      try {
+        state.revision = await writeDraft(state.groups)
+        state.storageError = ''
+      } catch (reason) {
+        state.dirty = true
+        if (reason?.status === 409) showDraftConflict()
+        else state.storageError = '靶位未保存到服务器，请重试保存后再离开。'
+        break
       }
-    } catch {
-      if (!disposed) state.storageError = '无法读取本地草稿，请重新选择站位表。'
-    } finally {
-      if (!disposed) state.draftLoaded = true
+    }
+  })().finally(() => {
+    state.saving = false
+    pendingRangeSave = undefined
+  })
+  return pendingRangeSave
+}
+
+function applyDraft(parsed, groups, revision, clearRanking = true) {
+  const kept = new Set(artifactUrls(groups))
+  for (const url of artifactUrls(state.groups)) if (!kept.has(url)) releaseDownloadUrl(url)
+  if (clearRanking) clearUrl(state, 'rankingUrl')
+  clearUrl(state, 'zipUrl')
+  Object.assign(state, parsed, { groups, revision, planned: !!(parsed.file || parsed.teamFile),
+    dirty: false, storageError: '', loadFailed: false, conflict: false })
+}
+
+async function restoreDraft(signal, discardUnsaved = false) {
+  if (state.dirty && !discardUnsaved) return
+  try {
+    const remote = checkedDraft(await eventAPI.getScorecardDraft(props.event.id, signal))
+    if (disposed) return
+    if (remote.revision !== state.revision || discardUnsaved) {
+      const parsed = { file: null, teamFile: null, pages: [], sourceGroups: [], teamSourceGroups: [] }
+      await Promise.all([['station', remote.station_filename], ['team', remote.team_filename]].map(async ([kind, filename]) => {
+        if (!filename) return
+        const blob = await eventAPI.getScorecardDraftWorkbook(props.event.id, kind, remote.revision, signal)
+        if (!(blob instanceof Blob) || !blob.size) throw new Error('服务器返回的 Excel 文件无效。')
+        const file = new File([blob], filename, { type: blob.type })
+        Object.assign(parsed, await parseWorkbook(file, kind === 'team'))
+      }))
+      if (disposed) return
+      const groups = await buildGroups(parsed, remote.groups, signal, true)
+      if (disposed) return
+      applyDraft(parsed, groups, remote.revision)
+    } else {
+      state.storageError = ''
+      state.loadFailed = false
+      state.conflict = false
+    }
+    if (remote.revision === 0) {
+      // Optional and out of the critical path for a fresh browser. Never override server data.
+      void loadLegacyScorecardDraft(props.event.id).then(draft => {
+        if (!disposed && state.revision === 0 && (draft?.workbook?.file || draft?.workbook?.teamFile)) legacyDraft.value = draft
+      })
+    } else legacyDraft.value = null
+  } catch {
+    if (!disposed) {
+      state.loadFailed = true
+      state.storageError = '无法读取服务器上的记分纸草稿，请重新读取。'
     }
   }
+}
+
+function reloadDraft() {
+  return run('正在重新读取服务器草稿…', signal => restoreDraft(signal, true))
 }
 
 function readWorkbook(file) {
@@ -258,67 +326,83 @@ function checkedRounds(plan, count, format) {
   }
   return plan.rounds
 }
-async function planGroups(signal) {
+async function buildGroups(parsed, previous, signal, fromStoredRanges = false) {
+  const sourceGroups = [...parsed.sourceGroups, ...parsed.teamSourceGroups]
+  if (!sourceGroups.length) return []
+  const plans = new Map()
+  for (const group of sourceGroups) {
+    const count = group.participantCount
+    const key = planKey(group)
+    if (count < 2 || count > 128 || plans.has(key)) continue
+    const format = teamFormat(group)
+    const plan = await eventAPI.eliminationRounds(props.event.id, count, signal, ...(format ? [format] : []))
+    if (disposed) return []
+    plans.set(key, checkedRounds(plan, count, format))
+  }
+  const { reconcileScorecardGroups } = await import('@/utils/scorecardBatch')
+  const planned = sourceGroups.map(group => ({ ...group, rounds: plans.get(planKey(group)) ?? [] }))
+  const prior = fromStoredRanges ? previous.filter(group => group && typeof group.ranges === 'object' && group.ranges).map(group => {
+    // The workbook and current bracket rules define the plan. Stored ranges apply
+    // only when the roster fingerprint and the complete set of rounds still match.
+    const rounds = plans.get(planKey(group)) ?? []
+    return { ...group, rounds: Object.keys(group.ranges).length === rounds.length &&
+      rounds.every(round => Object.hasOwn(group.ranges, round.key)) ? rounds : [] }
+  }) : previous
+  return reconcileScorecardGroups(prior, planned)
+}
+
+async function parseWorkbook(file, isTeam) {
+  const label = isTeam ? '团混队伍表' : '站位表'
+  if (!/\.xlsx$/i.test(file.name)) throw new Error('请选择 .xlsx 格式的' + label + '。')
+  if (file.size > 10 * 1024 * 1024) throw new Error(label + '文件不能超过 10 MB。')
+  const bytes = await readWorkbook(file)
+  if (isTeam) {
+    const { parseTeamScorecardGroups } = await import('@/utils/teamScorecardInput')
+    const groups = parseTeamScorecardGroups(bytes)
+    if (!groups.length) throw new Error('没有识别到团体或混双队伍，请检查工作簿。')
+    return { teamFile: file, teamSourceGroups: groups }
+  }
+  const { parseStationScorecards } = await import('@/utils/stationScorecardInput')
+  const parsed = parseStationScorecards(bytes)
+  return { file, pages: parsed.pages, sourceGroups: parsed.groups }
+}
+
+async function uploadDraft(files, signal, legacyGroups) {
+  const parsed = { file: state.file, teamFile: state.teamFile, pages: state.pages,
+    sourceGroups: state.sourceGroups, teamSourceGroups: state.teamSourceGroups }
+  const entries = await Promise.all(Object.entries(files).map(async ([kind, file]) => {
+    Object.assign(parsed, await parseWorkbook(file, kind === 'team'))
+    return [kind, await encodeScorecardWorkbook(file)]
+  }))
+  if (disposed) return
+  const groups = await buildGroups(parsed, legacyGroups ?? state.groups, signal, !!legacyGroups)
+  if (disposed) return
   try {
-    const sourceGroups = [...state.sourceGroups, ...state.teamSourceGroups]
-    const plans = new Map()
-    for (const group of sourceGroups) {
-      const count = group.participantCount
-      const key = planKey(group)
-      if (count < 2 || count > 128 || plans.has(key)) continue
-      const format = teamFormat(group)
-      const plan = await eventAPI.eliminationRounds(props.event.id, count, signal, ...(format ? [format] : []))
-      if (disposed) return
-      plans.set(key, checkedRounds(plan, count, format))
+    const revision = await writeDraft(groups, Object.fromEntries(entries), signal)
+    if (!disposed) {
+      applyDraft(parsed, groups, revision, !!files.station)
+      legacyDraft.value = null
     }
-    const { reconcileScorecardGroups } = await import('@/utils/scorecardBatch')
-    if (disposed) return
-    const next = reconcileScorecardGroups(state.groups, sourceGroups.map(group => ({ ...group, rounds: plans.get(planKey(group)) ?? [] })))
-    const kept = new Set(artifactUrls(next))
-    for (const url of artifactUrls(state.groups)) if (!kept.has(url)) releaseDownloadUrl(url)
-    state.groups = next
-    state.planned = true
-    state.planError = ''
-    await persistDraft()
   } catch (reason) {
-    if (!disposed) state.planError = typeof reason?.detail === 'string' ? reason.detail : reason?.message || '淘汰赛轮次计算失败，请重试。'
+    if (disposed) return
+    if (reason?.status === 409) showDraftConflict()
+    else throw new Error(typeof reason?.detail === 'string' ? reason.detail : '无法将 Excel 保存到服务器，请重新上传。')
   }
 }
-function retryPlan() {
-  return run('正在重新计算轮次…', planGroups)
-}
+
 function chooseWorkbook(event, isTeam) {
   const file = event.target.files?.[0]
   event.target.value = ''
-  if (!file) return
+  if (!file || uploadLocked.value) return
   const label = isTeam ? '团混队伍表' : '站位表'
-  return run('正在解析' + label + '、计算轮次…', async signal => {
-    if (!/\.xlsx$/i.test(file.name)) throw new Error('请选择 .xlsx 格式的' + label + '。')
-    if (file.size > 10 * 1024 * 1024) throw new Error(label + '文件不能超过 10 MB。')
-    const bytes = await readWorkbook(file)
-    if (isTeam) {
-      const { parseTeamScorecardGroups } = await import('@/utils/teamScorecardInput')
-      if (disposed) return
-      const groups = parseTeamScorecardGroups(bytes)
-      if (!groups.length) throw new Error('没有识别到团体或混双队伍，请检查工作簿。')
-      state.teamFile = file
-      state.teamSourceGroups = groups
-    } else {
-      const { parseStationScorecards } = await import('@/utils/stationScorecardInput')
-      if (disposed) return
-      const parsed = parseStationScorecards(bytes)
-      clearUrl(state, 'rankingUrl')
-      state.file = file
-      state.pages = parsed.pages
-      state.sourceGroups = parsed.groups
-    }
-    clearUrl(state, 'zipUrl')
-    state.planned = false
-    state.planError = ''
-    state.workbookSaved = false
-    await persistDraft(true)
-    if (!disposed) await planGroups(signal)
-  })
+  return run('正在读取并保存' + label + '…', signal => uploadDraft({ [isTeam ? 'team' : 'station']: file }, signal))
+}
+
+function migrateLegacyDraft() {
+  if (uploadLocked.value || state.revision !== 0 || !legacyDraft.value) return
+  const { workbook, configuration } = legacyDraft.value
+  const files = { ...(workbook.file ? { station: workbook.file } : {}), ...(workbook.teamFile ? { team: workbook.teamFile } : {}) }
+  return run('正在迁移旧草稿…', signal => uploadDraft(files, signal, configuration?.groups ?? []))
 }
 function bestEffortDownload(url, filename) {
   try { startDownload(url, filename) } catch { /* Keep the manual link when the browser blocks an automatic download. */ }
@@ -395,6 +479,8 @@ function generateBatch() {
 }
 async function close() {
   if (operation.value || !open.value) return
+  await pendingRangeSave
+  if (disposed || operation.value || !open.value) return
   open.value = false
   await nextTick()
   if (!disposed) emit('close')
@@ -408,10 +494,7 @@ async function loadDivisionDictionary(signal) {
   }
 }
 onMounted(() => {
-  void run('正在加载组别及本地草稿…', async signal => {
-    await Promise.all([restoreDraft(), loadDivisionDictionary(signal)])
-    if (!disposed && (state.file || state.teamFile) && !state.planned) await planGroups(signal)
-  })
+  void run('正在加载组别及服务器草稿…', signal => Promise.all([restoreDraft(signal), loadDivisionDictionary(signal)]))
 })
 onBeforeUnmount(() => { disposed = true; controller?.abort() })
 </script>
@@ -458,5 +541,6 @@ onBeforeUnmount(() => { disposed = true; controller?.abort() })
 .progress { position: sticky; top: 0; z-index: 1; padding: 6px; background: #eef2ff; border-radius: 5px; }
 .rounds .hint { margin-top: 5px; font-size: 12px; color: #555; }
 .storage-note { font-size: 12px; color: #555; }
+.draft-feedback { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .error, .rounds .hint.error { color: #a02e29; }
 </style>

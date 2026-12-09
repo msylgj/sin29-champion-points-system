@@ -11,6 +11,7 @@ from app.models.event import Event
 from app.models.event_configuration import EventConfiguration
 from app.models.event_registration import EventRegistration
 from app.models.score import Score
+from app.models.scorecard_draft import ScorecardDraft
 from app.services.event_configuration_service import EventConfigurationService
 from app.security import verify_admin_token
 
@@ -139,6 +140,7 @@ def delete_event(
         ).delete(synchronize_session="fetch")
         db.query(Score).filter(Score.event_id == event_id).delete(synchronize_session="fetch")
         db.query(EventConfiguration).filter(EventConfiguration.event_id == event_id).delete(synchronize_session="fetch")
+        db.query(ScorecardDraft).filter(ScorecardDraft.event_id == event_id).delete(synchronize_session="fetch")
         deleted = db.query(Event).filter(
             Event.id == event_id, Event.year == year, Event.season == season,
         ).delete(synchronize_session="fetch")

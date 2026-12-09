@@ -3,17 +3,19 @@ import { createApp, nextTick } from 'vue'
 import * as XLSX from 'xlsx/xlsx.mjs'
 import EventList from './EventList.vue'
 
-const { push, getList, deleteEvent, rankingScorecards, eliminationRounds, eliminationScorecards, eliminationScorecardChecklist, drafts, loadDraft, saveWorkbook, saveConfiguration, deleteDraft } = vi.hoisted(() => ({
+const { push, getList, deleteEvent, rankingScorecards, eliminationRounds, eliminationScorecards, eliminationScorecardChecklist,
+  drafts, getScorecardDraft, getScorecardDraftWorkbook, saveScorecardDraft, loadLegacyDraft } = vi.hoisted(() => ({
   push: vi.fn(), getList: vi.fn(), deleteEvent: vi.fn(), rankingScorecards: vi.fn(),
   eliminationRounds: vi.fn(), eliminationScorecards: vi.fn(), eliminationScorecardChecklist: vi.fn(), drafts: new Map(),
-  loadDraft: vi.fn(), saveWorkbook: vi.fn(), saveConfiguration: vi.fn(), deleteDraft: vi.fn(),
+  getScorecardDraft: vi.fn(), getScorecardDraftWorkbook: vi.fn(), saveScorecardDraft: vi.fn(), loadLegacyDraft: vi.fn(),
 }))
-vi.mock('@/utils/scorecardDraftStorage', () => ({
-  loadScorecardDraft: loadDraft, saveScorecardWorkbook: saveWorkbook, saveScorecardConfiguration: saveConfiguration, deleteScorecardDraft: deleteDraft,
+vi.mock('@/utils/scorecardDraftStorage', async importOriginal => ({
+  ...await importOriginal(), loadLegacyScorecardDraft: loadLegacyDraft,
 }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push }) }))
 vi.mock('@/api', () => ({
-  eventAPI: { getList, delete: deleteEvent, rankingScorecards, eliminationRounds, eliminationScorecards, eliminationScorecardChecklist },
+  eventAPI: { getList, delete: deleteEvent, rankingScorecards, eliminationRounds, eliminationScorecards, eliminationScorecardChecklist,
+    getScorecardDraft, getScorecardDraftWorkbook, saveScorecardDraft },
   dictionaryAPI: { getAll: async () => ({ data: { competitionGroups: [
     { bow_type: 'recurve', distance: '10m', group_code: 'A' },
     { bow_type: 'compound', distance: '18m', group_code: 'B' },
@@ -29,13 +31,30 @@ function mount(component = EventList, props = {}) {
   app = createApp(component, props)
   app.mount(root)
 }
+const emptyDraft = () => ({ revision: 0, groups: [], workbooks: {} })
+const draftMetadata = ({ revision, groups, workbooks }) => ({
+  revision, groups, station_filename: workbooks.station?.filename ?? null, team_filename: workbooks.team?.filename ?? null,
+})
+async function writeServerDraft(id, { revision, workbooks, groups }) {
+  const old = drafts.get(id) ?? emptyDraft()
+  if (old.revision !== revision) throw { status: 409 }
+  const next = { revision: revision + 1, workbooks: { ...old.workbooks, ...workbooks }, groups }
+  drafts.set(id, next)
+  return draftMetadata(next)
+}
 beforeEach(() => {
-  for (const mock of [getList, push, deleteEvent, rankingScorecards, eliminationRounds, eliminationScorecards, eliminationScorecardChecklist, loadDraft, saveWorkbook, saveConfiguration, deleteDraft]) mock.mockReset()
+  for (const mock of [getList, push, deleteEvent, rankingScorecards, eliminationRounds, eliminationScorecards, eliminationScorecardChecklist,
+    getScorecardDraft, getScorecardDraftWorkbook, saveScorecardDraft, loadLegacyDraft]) mock.mockReset()
   drafts.clear()
-  loadDraft.mockImplementation(async id => drafts.get(id) ?? null)
-  saveWorkbook.mockImplementation(async (id, workbook, configuration) => { drafts.set(id, { workbook, configuration }) })
-  saveConfiguration.mockImplementation(async (id, configuration) => { drafts.set(id, { ...drafts.get(id), configuration }) })
-  deleteDraft.mockImplementation(async id => { drafts.delete(id) })
+  getScorecardDraft.mockImplementation(async id => draftMetadata(drafts.get(id) ?? emptyDraft()))
+  getScorecardDraftWorkbook.mockImplementation(async (id, kind, revision) => {
+    const draft = drafts.get(id)
+    if (draft.revision !== revision) throw { status: 409 }
+    const file = draft.workbooks[kind]
+    return new Blob([Uint8Array.from(atob(file.data), char => char.charCodeAt(0))], { type: checklistMime })
+  })
+  saveScorecardDraft.mockImplementation(writeServerDraft)
+  loadLegacyDraft.mockResolvedValue(null)
 })
 afterEach(() => { app?.unmount(); root?.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
@@ -100,7 +119,7 @@ it('requires an exact copyable name, prevents duplicate deletion, and refreshes 
   opener.click()
   await nextTick()
   const dialog = document.querySelector('[role=dialog]')
-  expect(dialog.textContent).toContain('将同步清理对应的报名信息、成绩和赛事配置')
+  expect(dialog.textContent).toContain('将同步清理对应的报名信息、成绩、赛事配置和记分纸草稿')
   expect(dialog.textContent).toContain('是否确定要删除「2026年冬季赛」')
   const name = dialog.querySelector('[data-test=delete-event-name]').textContent
   expect(name).toBe('2026年冬季赛')
@@ -214,7 +233,7 @@ function workbook(first = '选手甲') {
   XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['2024赛季 第一站 春季赛'], ['03.02比赛日站位表'], ['10米反曲弓男子组'], header, positions(first, '选手乙'), ['18米复合弓女子组'], header, positions('选手丙', '选手丁')]), '站位表')
   return new File([XLSX.write(book, { type: 'array', bookType: 'xlsx' })], '站位.xlsx')
 }
-async function openScorecards(season = '秋季赛') {
+async function openScorecards(season = '秋季赛', waitWritable = true) {
   const opener = await vi.waitFor(() => {
     const node = root.querySelector('[aria-label="生成2026年' + season + '记分纸"]')
     expect(node).not.toBeNull()
@@ -223,10 +242,12 @@ async function openScorecards(season = '秋季赛') {
   opener.click()
   await nextTick()
   expect(dialog().textContent).toContain('2026年' + season)
-  await vi.waitFor(() => expect(dialog().querySelector('input[type=file]').disabled).toBe(false))
+  if (waitWritable) await vi.waitFor(() => expect(dialog().querySelector('input[type=file]').disabled).toBe(false))
 }
 async function upload(file, expectedPlans, isTeam = false, groupCount = 2) {
   const input = dialog().querySelectorAll('input[type=file]')[isTeam ? 1 : 0]
+  await nextTick()
+  await vi.waitFor(() => expect(input.disabled).toBe(false))
   Object.defineProperty(input, 'files', { value: [file], configurable: true })
   input.dispatchEvent(new Event('change', { bubbles: true }))
   if (expectedPlans != null) await vi.waitFor(() => {
@@ -403,49 +424,121 @@ it('retains drafts on reopening and clears only the changed roster on reimport',
   expect(action('生成排位记分纸').disabled).toBe(false)
 })
 
-it('restores the uploaded File and parsed configuration after a fresh page mount', async () => {
+it('restores the server Excel and both complete and partial target ranges in a fresh page', async () => {
   setupScorecards()
   await openScorecards()
-  const file = workbook()
-  await upload(file, 1)
-  expect(drafts.get(89).workbook.file).toBe(file)
-  expect(drafts.get(89).workbook.pages).toHaveLength(4)
+  await upload(workbook(), 1)
+  expect(drafts.get(89).workbooks.station.filename).toBe('站位.xlsx')
+  expect(saveScorecardDraft.mock.calls[0][1]).toMatchObject({
+    revision: 0, workbooks: { station: { data: expect.any(String) } },
+    groups: Array.from({ length: 2 }, () => ({ fingerprint: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) })),
+  })
   fill(groups()[0], 24, 25)
   fill(groups()[1], 74, '')
-  await vi.waitFor(() => expect(drafts.get(89).configuration.groups[1].ranges.gold).toEqual([74, '']))
-  expect(saveWorkbook).toHaveBeenCalledOnce()
+  await vi.waitFor(() => expect(drafts.get(89).groups[1].ranges.gold).toEqual([74, '']))
+  expect(saveScorecardDraft.mock.calls.slice(1).every(([, payload]) => !payload.workbooks)).toBe(true)
   app.unmount()
   root.remove()
   mount()
   await openScorecards('冬季赛')
   expect(groups()).toHaveLength(0)
   await closeScorecards()
+  loadLegacyDraft.mockClear()
   await openScorecards()
   expect(action('生成排位记分纸').disabled).toBe(false)
   expect(dialog().textContent).toContain('已导入：站位.xlsx')
+  expect(dialog().textContent).toContain('已保存到服务器')
   expect([...groups()[0].querySelectorAll('input')].map(input => input.value)).toEqual(['24', '25'])
   expect([...groups()[1].querySelectorAll('input')].map(input => input.value)).toEqual(['74', ''])
-  expect(eliminationRounds).toHaveBeenCalledTimes(1)
-  expect(deleteDraft).not.toHaveBeenCalled()
-  await closeScorecards()
-  deleteEvent.mockResolvedValue()
-  root.querySelector('[aria-label="删除2026年秋季赛"]').click()
-  await nextTick()
-  await enterName('2026年秋季赛')
-  confirmButton().click()
-  await vi.waitFor(() => expect(deleteDraft).toHaveBeenCalledExactlyOnceWith(89))
-  expect(drafts.has(89)).toBe(false)
+  expect(eliminationRounds).toHaveBeenCalledTimes(2)
+  expect(getScorecardDraftWorkbook).toHaveBeenCalledExactlyOnceWith(89, 'station', drafts.get(89).revision, expect.any(AbortSignal))
+  expect(loadLegacyDraft).not.toHaveBeenCalled()
 })
 
-it('keeps the workbook usable and warns when browser storage is unavailable', async () => {
-  loadDraft.mockRejectedValue(new Error('Blocked'))
-  saveWorkbook.mockRejectedValue(new Error('Quota exceeded'))
+it('retries a failed server load and a failed range save without losing in-page edits', async () => {
+  getScorecardDraft.mockRejectedValueOnce(new Error('Offline'))
+  setupScorecards()
+  await openScorecards('秋季赛', false)
+  await vi.waitFor(() => expect(dialog().textContent).toContain('无法读取服务器上的记分纸草稿'))
+  expect(dialog().querySelector('input[type=file]').disabled).toBe(true)
+  await vi.waitFor(() => expect(action('重新读取服务器草稿').disabled).toBe(false))
+  action('重新读取服务器草稿').click()
+  await upload(workbook(), 1)
+  saveScorecardDraft.mockRejectedValueOnce(new Error('Offline'))
+  fill(groups()[0], 17)
+  await vi.waitFor(() => expect(dialog().textContent).toContain('靶位未保存到服务器'))
+  expect(drafts.get(89).groups[0].ranges.gold).toEqual(['', ''])
+  action('重试保存').click()
+  await vi.waitFor(() => expect(dialog().textContent).toContain('已保存到服务器'))
+  expect(drafts.get(89).groups[0].ranges.gold).toEqual([17, 17])
+})
+
+it('keeps the previous workbook and target numbers if replacing it fails on the server', async () => {
   setupScorecards()
   await openScorecards()
-  expect(dialog().textContent).toContain('无法读取本地草稿')
   await upload(workbook(), 1)
-  expect(dialog().textContent).toContain('刷新可能丢失当前修改')
+  fill(groups()[0], 12)
+  await vi.waitFor(() => expect(drafts.get(89).groups[0].ranges.gold).toEqual([12, 12]))
+  const previous = drafts.get(89)
+  saveScorecardDraft.mockRejectedValueOnce({ detail: '服务器暂不可用' })
+  await upload(workbook('替换选手'), null)
+  await vi.waitFor(() => expect(dialog().textContent).toContain('服务器暂不可用'))
+  expect(drafts.get(89)).toBe(previous)
+  expect([...groups()[0].querySelectorAll('input')].map(input => input.value)).toEqual(['12', '12'])
   expect(action('生成排位记分纸').disabled).toBe(false)
+})
+
+it('serializes rapid edits and will not overwrite a newer draft from another browser', async () => {
+  setupScorecards()
+  await openScorecards()
+  await upload(workbook(), 1)
+  let finish
+  saveScorecardDraft.mockImplementationOnce((id, payload) => new Promise(resolve => {
+    finish = () => resolve(writeServerDraft(id, payload))
+  }))
+  fill(groups()[0], 12)
+  fill(groups()[1], 6, 7)
+  expect(saveScorecardDraft).toHaveBeenCalledTimes(2)
+  finish()
+  await vi.waitFor(() => expect(drafts.get(89).groups[1].ranges.gold).toEqual([6, 7]))
+  await vi.waitFor(() => expect(dialog().textContent).toContain('已保存到服务器'))
+  expect(saveScorecardDraft.mock.calls.map(([, body]) => body.revision)).toEqual([0, 1, 2])
+  expect(drafts.get(89).groups.map(group => group.ranges.gold)).toEqual([[12, 12], [6, 7]])
+
+  const latest = structuredClone(drafts.get(89))
+  latest.revision++
+  latest.groups[0].ranges.gold = [18, 18]
+  drafts.set(89, latest)
+  fill(groups()[0], 30)
+  await vi.waitFor(() => expect(dialog().textContent).toContain('未覆盖其他设备的修改'))
+  expect(drafts.get(89).groups[0].ranges.gold).toEqual([18, 18])
+  expect(groups()[0].querySelector('fieldset').disabled).toBe(true)
+  action('放弃未保存修改并重新读取').click()
+  await vi.waitFor(() => expect([...groups()[0].querySelectorAll('input')].map(input => input.value)).toEqual(['18', '18']))
+  expect(groups()[0].querySelector('fieldset').disabled).toBe(false)
+})
+
+it('only migrates legacy browser files and target numbers on explicit request when the server is empty', async () => {
+  const { parseStationScorecards } = await import('@/utils/stationScorecardInput')
+  const file = workbook()
+  const bytes = await new Promise(resolve => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.readAsArrayBuffer(file)
+  })
+  const parsed = parseStationScorecards(bytes)
+  loadLegacyDraft.mockResolvedValue({ workbook: { file }, configuration: {
+    groups: parsed.groups.map(group => ({ ...group, ranges: { gold: [6, 6] } })),
+  } })
+  setupScorecards()
+  await openScorecards()
+  await vi.waitFor(() => expect(action('迁移此浏览器的旧草稿')).toBeDefined())
+  expect(saveScorecardDraft).not.toHaveBeenCalled()
+  action('迁移此浏览器的旧草稿').click()
+  await vi.waitFor(() => expect(dialog().textContent).toContain('已保存到服务器'))
+  expect(drafts.get(89).groups[0].ranges.gold).toEqual([6, 6])
+  expect(drafts.get(89).workbooks.station.filename).toBe('站位.xlsx')
+  expect(action('迁移此浏览器的旧草稿')).toBeUndefined()
 })
 
 function teamWorkbook(first = '团甲选手') {
@@ -537,5 +630,8 @@ it('combines personal, team and mixed-team plans without merging matching bows o
   mount()
   await openScorecards()
   expect(dialog().textContent).toContain('已导入：团混.xlsx · 2 组')
+  expect(dialog().textContent).toContain('已导入：站位.xlsx')
+  expect(getScorecardDraftWorkbook.mock.calls.map(([, kind]) => kind)).toEqual(['station', 'team'])
+  expect(groups()[0].querySelector('input').value).toBe('7')
   expect(groups()[3].querySelector('input').value).toBe('16')
 })

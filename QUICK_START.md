@@ -37,7 +37,7 @@ docker compose up -d --build
 docker compose -f docker-compose.prod.yml up -d
 ```
 
-默认前端入口为 `http://localhost:8080/points-display`，后端为 `http://localhost:8000`，OpenAPI 为 `http://localhost:8000/docs`。实际端口以环境配置为准。部署时在外部代理启用 HTTPS，并限制数据库和后端端口的访问范围。
+默认前端入口为 `http://localhost:8080/points-display`，后端为 `http://localhost:8000`，OpenAPI 为 `http://localhost:8000/docs`。实际端口以环境配置为准。部署时在外部代理启用 HTTPS，并限制数据库和后端端口的访问范围。记分纸草稿由后端启动时自动创建缺失的数据表，原始 Excel 和靶位均随数据库备份迁移。若另有一层外部反向代理，请允许记分纸草稿接口（`/api/events/{id}/scorecard-draft`）的请求体最大 28 MiB，以支持迁移两个各 10 MiB 的 Excel。
 
 查看状态、日志、停止时使用同一个 Compose 文件：
 
